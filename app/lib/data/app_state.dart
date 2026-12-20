@@ -745,7 +745,13 @@ class AppState extends ChangeNotifier {
     DateTime? from,
     DateTime? to,
   }) async {
-    String q(String? v) => '"${(v ?? '').replaceAll('"', '""')}"';
+    // A subject starting with = + - @ would run as a formula in Excel or
+    // LibreOffice; the apostrophe makes it plain text.
+    String q(String? v) {
+      final s = v ?? '';
+      final formula = RegExp(r'^[=+\-@\t\r]').hasMatch(s);
+      return '"${formula ? "'" : ''}${s.replaceAll('"', '""')}"';
+    }
     final List<Message> rows;
     if (live) {
       final page = await _fetchPage(

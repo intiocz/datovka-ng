@@ -229,7 +229,7 @@ impl LegacyStore {
                 e.message_status,
                 e.attachment_size_kb.map(|v| v as i64),
                 e.dm_type,
-                report.as_ref().map(|r| r.signature_valid),
+                report.as_ref().map(|r| r.signature_valid && r.signer_is_isds != Some(false)),
             ],
         )?;
         store_signature_details(&tx, dm_id, zfo, report.as_ref())?;
@@ -332,7 +332,7 @@ impl LegacyStore {
                 let report = crate::verify::verify_zfo(&zfo).ok();
                 tx.execute(
                     "UPDATE messages SET is_verified = ?2, _origin = 'tReturnedMessage' WHERE dmID = ?1",
-                    params![dm_id, report.as_ref().map(|r| r.signature_valid)],
+                    params![dm_id, report.as_ref().map(|r| r.signature_valid && r.signer_is_isds != Some(false))],
                 )?;
                 store_signature_details(&tx, dm_id, &zfo, report.as_ref())?;
                 done += 1;

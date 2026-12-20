@@ -22,6 +22,11 @@ fn local(name: &[u8]) -> String {
     }
 }
 
+/// Deepest nesting of elements. ISDS documents stay under twenty; `find` and
+/// dropping the tree recurse once per level, so a document nested without
+/// end would overflow the stack.
+const MAX_DEPTH: usize = 256;
+
 pub fn parse(input: &[u8]) -> Result<Element> {
     let mut reader = Reader::from_reader(input);
     reader.config_mut().trim_text(false);
@@ -30,6 +35,9 @@ pub fn parse(input: &[u8]) -> Result<Element> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                if stack.len() > MAX_DEPTH {
+                    return Err(Error::Xml("příliš hluboko zanořené elementy".into()));
+                }
                 stack.push(start_element(&e)?);
             }
             Ok(Event::Empty(e)) => {
@@ -135,6 +143,14 @@ pub fn escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_crash() {
+        let deep = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
+        assert!(parse(deep.as_bytes()).is_err());
+        let fine = format!("{}{}", "<a>".repeat(200), "</a>".repeat(200));
+        assert!(parse(fine.as_bytes()).unwrap().find("zzz").is_none());
+    }
 
     #[test]
     fn parses_namespaced_document() {

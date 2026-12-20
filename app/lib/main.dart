@@ -38,6 +38,13 @@ Future<void> main() async {
       // The picker then fails as before; the rest of the app is unaffected.
     }
   }
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    try {
+      CoreBridge.shareDir = '${(await getTemporaryDirectory()).path}/share';
+    } on Object {
+      // The default under the system's temporary folder is used.
+    }
+  }
   await loadGovTemplates();
   const devDir = String.fromEnvironment('DATOVKA_DATA_DIR');
   if (devDir.isNotEmpty) {

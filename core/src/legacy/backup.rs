@@ -71,7 +71,13 @@ fn add_tree(w: &mut Zip, dir: &Path, prefix: &str) -> Result<u64> {
                 continue;
             }
             let inner = format!("{prefix}{name}");
-            if entry.file_type()?.is_dir() {
+            let kind = entry.file_type()?;
+            // A link could lead out of the data folder and pack a file that
+            // was never part of it.
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
                 stack.push((entry.path(), format!("{inner}/")));
                 continue;
             }
@@ -154,6 +160,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(back.join("sub/x.txt")).unwrap(), "x");
         assert!(!back.join(".datovka-zamek.json").exists());
         for d in [data, out.parent().unwrap().to_path_buf(), back] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_left_out_of_a_backup() {
+        let outside = temp("link-outside");
+        std::fs::write(outside.join("tajne.txt"), "tajne").unwrap();
+        let data = temp("link-data");
+        std::fs::write(data.join("dsgui.conf"), "[credentials]\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("tajne.txt"), data.join("poznamky.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, data.join("slozka")).unwrap();
+        let out = temp("link-out").join("zaloha.zip");
+        assert_eq!(zip_dir(&data, &out).unwrap(), 1);
+        let back = temp("link-back");
+        unzip_backup(&out, &back).unwrap();
+        assert!(!back.join("poznamky.txt").exists());
+        assert!(!back.join("slozka").exists());
+        for d in [outside, data, out.parent().unwrap().to_path_buf(), back] {
             std::fs::remove_dir_all(d).unwrap();
         }
     }

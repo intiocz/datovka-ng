@@ -7,7 +7,9 @@ import 'package:ffi/ffi.dart';
 
 import 'android_bridge.dart';
 import 'data_folder.dart';
+import 'safe_name.dart';
 import 'user_error.dart';
+import 'windows_shell.dart';
 
 typedef _Str = Pointer<Utf8>;
 
@@ -248,18 +250,42 @@ class CoreBridge {
     } else if (Platform.isMacOS) {
       await Process.run('open', [path]);
     } else if (Platform.isWindows) {
-      await Process.run('cmd', ['/c', 'start', '', path]);
+      if (!windowsShellOpen(path)) {
+        throw UserError('Soubor se nepodařilo otevřít.');
+      }
     } else {
       await Process.run('xdg-open', [path]);
     }
   }
 
-  String tempPath(String name) {
-    final dir = Directory('${Directory.systemTemp.path}/datovka')
-      ..createSync(recursive: true);
-    final safe = name.replaceAll(RegExp(r'[/\\:]'), '_');
-    return '${dir.path}/$safe';
+  /// Android: the one folder of the app's cache that other apps may be
+  /// handed files from (see `file_paths.xml`). Set at start.
+  static String? shareDir;
+
+  static String get androidShareDir =>
+      shareDir ?? '${Directory.systemTemp.path}/share';
+
+  static Directory? _temp;
+
+  /// Folder for files handed to other programs. On a computer it is made
+  /// for this run with a random name and only this user can enter it: a
+  /// fixed name in a shared /tmp could be prepared by another user. A phone
+  /// keeps temporary files inside the app.
+  static Directory _tempDir() {
+    if (Platform.isAndroid) {
+      return Directory(androidShareDir)..createSync(recursive: true);
+    }
+    if (Platform.isIOS) {
+      return Directory('${Directory.systemTemp.path}/datovka')
+        ..createSync(recursive: true);
+    }
+    final known = _temp;
+    if (known != null && known.existsSync()) return known;
+    return _temp = Directory.systemTemp.createTempSync('datovka-');
   }
+
+  String tempPath(String name) =>
+      '${_tempDir().path}${Platform.pathSeparator}${tempFileName(name)}';
 
   String get deviceName => Platform.localHostname;
 }

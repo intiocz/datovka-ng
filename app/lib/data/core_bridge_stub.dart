@@ -1,5 +1,7 @@
 class CoreBridge {
   static String dataDir = '';
+  static String? shareDir;
+  static String get androidShareDir => shareDir ?? 'share';
 
   static CoreBridge? open() => null;
 

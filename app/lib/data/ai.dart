@@ -27,12 +27,22 @@ class AiEvent {
   AiEvent.fromJson(Map<String, dynamic> j)
     : title = j['title'] as String? ?? '',
       date = DateTime.parse(j['date'] as String),
-      time = j['time'] as String? ?? '',
-      endTime = j['end_time'] as String? ?? '',
+      time = _hm(j['time']),
+      endTime = _hm(j['end_time']),
       kind = j['kind'] as String? ?? 'jine',
       location = j['location'] as String? ?? '',
       description = j['description'] as String? ?? '',
       source = j['source'] as String? ?? '';
+}
+
+/// A time of day as `HH:MM`, empty for anything else: the text comes from
+/// a model and goes into calendar lines.
+String _hm(Object? v) {
+  final m = RegExp(r'^(\d{1,2}):(\d{2})$').firstMatch(v is String ? v.trim() : '');
+  if (m == null) return '';
+  final h = int.parse(m[1]!), min = int.parse(m[2]!);
+  if (h > 23 || min > 59) return '';
+  return '${h.toString().padLeft(2, '0')}:${m[2]}';
 }
 
 class AiResult {
@@ -71,6 +81,10 @@ class AiSettings {
   static const _previousService = 'cz.user.datovka';
   static const _account = 'anthropic-api-key';
   static const openaiAccount = 'openai-api-key';
+
+  /// Key for a model at the user's own address (local or another service).
+  /// Kept apart, so the OpenAI key only ever goes to OpenAI.
+  static const endpointAccount = 'assistant-endpoint-key';
 
   static Future<String?> apiKey({String account = _account}) async {
     if (account == _account) {
@@ -233,6 +247,7 @@ Future<AiResult> analyzeMessage(CoreBridge? core, Message m) async {
   if (kind == AssistantKind.local || kind == AssistantKind.other) {
     final url = await AssistantPrefs.endpoint();
     if (url.startsWith('http')) {
+      checkAssistantUrl(url);
       return _askTextModel(
         core,
         m,
@@ -240,7 +255,8 @@ Future<AiResult> analyzeMessage(CoreBridge? core, Message m) async {
         model: await AssistantPrefs.model(
           fallback: kind == AssistantKind.local ? 'llama3.2' : 'local',
         ),
-        key: await AiSettings.apiKey(account: AiSettings.openaiAccount) ?? '',
+        key:
+            await AiSettings.apiKey(account: AiSettings.endpointAccount) ?? '',
       );
     }
     if (kind == AssistantKind.other) {
@@ -259,8 +275,8 @@ Future<AiResult> analyzeMessage(CoreBridge? core, Message m) async {
       'Předplatné tu není dostupné. Nainstalujte Claude Code, nebo zvolte API klíč.',
     );
   }
-  final dir = Directory('${Directory.systemTemp.path}/datovka-ai/${m.dmId}')
-    ..createSync(recursive: true);
+  // A new folder with a random name, open to this user only.
+  final dir = Directory.systemTemp.createTempSync('datovka-ai-');
   try {
     final p = core.call('ai_cli_prompt', [
       '',
@@ -290,11 +306,53 @@ Future<AiResult> analyzeMessage(CoreBridge? core, Message m) async {
   }
 }
 
+/// Text of a calendar line. Every kind of line break becomes the escaped
+/// `\n` and other control characters a space, so text from a message or
+/// from the model cannot start a line of its own.
 String _esc(String s) => s
+    .replaceAll('\r\n', '\n')
+    .replaceAll(RegExp('[\r\u0085\u2028\u2029]'), '\n')
+    .replaceAll(RegExp('[\u0000-\u0009\u000b-\u001f\u007f-\u009f]'), ' ')
     .replaceAll('\\', '\\\\')
     .replaceAll(';', '\\;')
     .replaceAll(',', '\\,')
     .replaceAll('\n', '\\n');
+
+/// Lines longer than 75 bytes continue on the next line after a space
+/// (RFC 5545), never in the middle of a character.
+String _fold(String line) {
+  if (utf8.encode(line).length <= 75) return line;
+  final out = StringBuffer();
+  var room = 75;
+  for (final r in line.runes) {
+    final c = String.fromCharCode(r);
+    final n = utf8.encode(c).length;
+    if (n > room) {
+      out.write('\r\n ');
+      room = 74;
+    }
+    out.write(c);
+    room -= n;
+  }
+  return out.toString();
+}
+
+/// Refuses an address that would send the text of attachments, or a key,
+/// over the network unencrypted. Plain http stays for this computer only.
+void checkAssistantUrl(String url) {
+  final u = Uri.tryParse(url.trim());
+  final host = u?.host.toLowerCase() ?? '';
+  final here =
+      host == 'localhost' ||
+      host == '::1' ||
+      RegExp(r'^127(\.\d{1,3}){3}$').hasMatch(host);
+  if (u == null || host.isEmpty || !(u.scheme == 'https' || (u.scheme == 'http' && here))) {
+    throw UserError(
+      'Adresa modelu musí začínat https://. Nešifrované http:// jde jen '
+      'pro model na tomto počítači (localhost).',
+    );
+  }
+}
 
 String _d(DateTime d) =>
     '${d.year.toString().padLeft(4, '0')}${d.month.toString().padLeft(2, '0')}${d.day.toString().padLeft(2, '0')}';
@@ -389,7 +447,7 @@ String buildIcs(Message m, List<AiEvent> events) {
     ]);
   }
   out.add('END:VCALENDAR');
-  return '${out.join('\r\n')}\r\n';
+  return '${out.map(_fold).join('\r\n')}\r\n';
 }
 
 /// Which assistant is connected, and the few fields it needs.
@@ -466,8 +524,15 @@ Future<AssistantNotice?> assistantNotice() async {
 }
 
 Future<String> _prompt(CoreBridge core, Message m) async {
-  final dir = Directory('${Directory.systemTemp.path}/datovka-ai/${m.dmId}')
-    ..createSync(recursive: true);
+  final dir = Directory.systemTemp.createTempSync('datovka-ai-');
+  try {
+    return await _promptFrom(core, m, dir);
+  } finally {
+    dir.deleteSync(recursive: true);
+  }
+}
+
+Future<String> _promptFrom(CoreBridge core, Message m, Directory dir) async {
   final p = core.call('ai_cli_prompt', [
     '',
     m.boxId,

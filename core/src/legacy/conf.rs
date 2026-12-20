@@ -261,29 +261,11 @@ mod tests {
 /// every other line of the file unchanged. Written atomically; the previous
 /// file is kept as `dsgui.conf.bak`.
 pub fn set_value(dir: &Path, username: &str, key: &str, value: &str) -> Result<()> {
+    one_line("hodnota", value)?;
     let path = dir.join("dsgui.conf");
     let text = std::fs::read_to_string(&path)?;
     let lines: Vec<&str> = text.lines().collect();
-
-    // Find the section of the account.
-    let mut section: Option<(usize, usize)> = None;
-    let mut start = None;
-    for (i, l) in lines.iter().enumerate() {
-        if l.trim().starts_with('[') {
-            if let (Some(s), None) = (start, section) {
-                if account_section_has(&lines[s..i], username) {
-                    section = Some((s, i));
-                }
-            }
-            start = l.trim().starts_with("[credentials").then_some(i);
-        }
-    }
-    if let (Some(s), None) = (start, section) {
-        if account_section_has(&lines[s..], username) {
-            section = Some((s, lines.len()));
-        }
-    }
-    let (s, e) = section.ok_or_else(|| crate::Error::Isds {
+    let (s, e) = account_section(&lines, username).ok_or_else(|| crate::Error::Isds {
         code: "account".into(),
         text: format!("účet {username} není v dsgui.conf"),
     })?;
@@ -309,6 +291,80 @@ pub fn set_value(dir: &Path, username: &str, key: &str, value: &str) -> Result<(
     Ok(())
 }
 
+/// Line range of the account section of `username`: its `[credentials…]`
+/// line and the line after its last one.
+fn account_section(lines: &[&str], username: &str) -> Option<(usize, usize)> {
+    let mut section: Option<(usize, usize)> = None;
+    let mut start = None;
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim().starts_with('[') {
+            if let (Some(s), None) = (start, section) {
+                if account_section_has(&lines[s..i], username) {
+                    section = Some((s, i));
+                }
+            }
+            start = l.trim().starts_with("[credentials").then_some(i);
+        }
+    }
+    if let (Some(s), None) = (start, section) {
+        if account_section_has(&lines[s..], username) {
+            section = Some((s, lines.len()));
+        }
+    }
+    section
+}
+
+/// A value that becomes one line of `dsgui.conf`. A line break in it would
+/// start a new key or a whole new section.
+fn one_line(what: &str, value: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
+        return Err(crate::Error::Isds {
+            code: "account".into(),
+            text: format!("{what} nesmí obsahovat konec řádku ani řídicí znaky"),
+        });
+    }
+    Ok(())
+}
+
+/// `text` without the `key=` lines of the account section of `username`;
+/// `None` when there is nothing to take out.
+fn without_key(text: &str, username: &str, key: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (s, e) = account_section(&lines, username)?;
+    let is_key = |l: &str| l.split_once('=').is_some_and(|(k, _)| k.trim() == key);
+    if !lines[s + 1..e].iter().any(|l| is_key(l)) {
+        return None;
+    }
+    let kept: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| !(*i > s && *i < e && is_key(l)))
+        .map(|(_, l)| *l)
+        .collect();
+    let mut out = kept.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Takes `key` out of the account section, in `dsgui.conf` and in the kept
+/// previous copy `dsgui.conf.bak`, so the old value stays in neither.
+fn remove_value(dir: &Path, username: &str, key: &str) -> Result<()> {
+    for name in ["dsgui.conf", "dsgui.conf.bak"] {
+        let path = dir.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(new_text) = without_key(&text, username, key) {
+            let tmp = dir.join(".dsgui.conf.tmp");
+            std::fs::write(&tmp, new_text)?;
+            std::fs::rename(tmp, path)?;
+        }
+    }
+    Ok(())
+}
+
 fn account_section_has(lines: &[&str], username: &str) -> bool {
     lines.iter().any(|l| {
         l.split_once('=')
@@ -316,14 +372,15 @@ fn account_section_has(lines: &[&str], username: &str) -> bool {
     })
 }
 
-/// Stores a new password (base64, as the original app does).
+/// Stores a new password in the system password store. A base64 password
+/// the original app left in `dsgui.conf` is the old one by now and anyone
+/// with the file could read it, so it is taken out, also from the `.bak`.
 pub fn set_password(dir: &Path, username: &str, password: &str) -> Result<()> {
-    set_value(
-        dir,
-        username,
-        "password",
-        &base64::engine::general_purpose::STANDARD.encode(password),
-    )
+    let test_env = load(dir)?
+        .into_iter()
+        .any(|a| a.username == username && a.test_env);
+    remove_value(dir, username, "password")?;
+    super::secrets::set_password(username, test_env, password)
 }
 
 /// Switches the login method of an account. A non-empty [secret] is stored:
@@ -375,13 +432,22 @@ mod write_tests {
     fn updates_only_the_account_section() {
         let dir = std::env::temp_dir().join(format!("datovka-conf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let conf = "[credentials]\nname=A\nusername=aaa\npassword=b2xk\n\n[credentials2]\nname=B\nusername=bbb\n\n[version]\nconfig_format=1\n";
+        let conf = "[credentials]\nname=A\nusername=aaa\npassword=b2xk\n\n[credentials2]\nname=B\nusername=pwb\npassword=c3Rhcg==\n\n[version]\nconfig_format=1\n";
         std::fs::write(dir.join("dsgui.conf"), conf).unwrap();
-        set_password(&dir, "bbb", "nove").unwrap();
-        set_password(&dir, "aaa", "x").unwrap();
+        // A new password goes to the password store; the readable one of
+        // the original app leaves the file and its previous copy.
+        set_value(&dir, "pwb", "name", "B").unwrap();
+        set_password(&dir, "pwb", "nove").unwrap();
         let accs = load(&dir).unwrap();
-        assert_eq!(accs[0].password.as_deref(), Some("x"));
-        assert_eq!(accs[1].password.as_deref(), Some("nove"));
+        assert_eq!(accs[0].password.as_deref(), Some("old"));
+        assert_eq!(accs[1].password, None);
+        assert_eq!(super::super::secrets::password("pwb", false).as_deref(), Some("nove"));
+        for name in ["dsgui.conf", "dsgui.conf.bak"] {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert!(!text.contains("c3Rhcg=="), "{name} still has the password");
+            assert!(text.contains("password=b2xk"), "{name} lost another account's line");
+        }
+        assert!(set_value(&dir, "aaa", "name", "A\n[credentials9]").is_err());
         let text = std::fs::read_to_string(dir.join("dsgui.conf")).unwrap();
         assert!(text.contains("[version]\nconfig_format=1\n"));
         set_value(&dir, "aaa", "name", "Nové jméno").unwrap();
@@ -536,6 +602,14 @@ pub fn add_account(
     } else {
         "[version]\nconfig_format=1\n".to_string()
     };
+    one_line("název schránky", name)?;
+    one_line("přihlašovací jméno", username)?;
+    if username.is_empty() || username != username.trim() || username.contains(['=', '[', ']']) {
+        return Err(crate::Error::Isds {
+            code: "account".into(),
+            text: "přihlašovací jméno nesmí obsahovat mezery na okraji ani znaky = [ ]".into(),
+        });
+    }
     let existing = parse(&text);
     if existing.iter().any(|a| a.username == username) {
         return Err(crate::Error::Isds {

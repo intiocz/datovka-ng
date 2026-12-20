@@ -54,6 +54,26 @@ enum Cmd {
     Show { zfo: PathBuf },
 }
 
+/// Text from a message or from the server for the terminal: control
+/// characters (ESC, C0, C1, DEL) are shown as `\u{..}`, so a sender cannot
+/// move the cursor, hide text or rename the window.
+fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The same for JSON that is already laid out in lines.
+fn clean_lines(s: &str) -> String {
+    s.split('\n').map(clean).collect::<Vec<_>>().join("\n")
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -69,9 +89,9 @@ async fn main() -> Result<()> {
                 let info = store.box_info(&acc)?;
                 println!(
                     "{:<8} {:<12} {:<30} {:>5} zpráv  {:?}",
-                    acc.username,
-                    info.box_id.unwrap_or_default(),
-                    acc.name,
+                    clean(&acc.username),
+                    clean(&info.box_id.unwrap_or_default()),
+                    clean(&acc.name),
                     store.messages(&acc)?.len(),
                     acc.login,
                 );
@@ -91,8 +111,8 @@ async fn main() -> Result<()> {
                     m.delivery_time
                         .map(|t| t.format("%Y-%m-%d").to_string())
                         .unwrap_or_default(),
-                    who.unwrap_or_default(),
-                    m.annotation.unwrap_or_default()
+                    clean(&who.unwrap_or_default()),
+                    clean(&m.annotation.unwrap_or_default())
                 );
             }
         }
@@ -114,7 +134,7 @@ async fn main() -> Result<()> {
                 }
             };
             let report = sync::sync_account(&store, &l, &acc).await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            println!("{}", clean_lines(&serde_json::to_string_pretty(&report)?));
         }
         Cmd::Find {
             user,
@@ -133,9 +153,9 @@ async fn main() -> Result<()> {
             for e in page.entries {
                 println!(
                     "{}  {:<50}  {}",
-                    e.box_id,
-                    e.name.unwrap_or_default(),
-                    e.address.unwrap_or_default()
+                    clean(&e.box_id),
+                    clean(&e.name.unwrap_or_default()),
+                    clean(&e.address.unwrap_or_default())
                 );
             }
             println!("celkem {}", page.total);
@@ -143,9 +163,9 @@ async fn main() -> Result<()> {
         Cmd::Show { zfo } => {
             let data = std::fs::read(&zfo)?;
             let msg = datovka_core::zfo::parse_message(&data)?;
-            println!("{}", serde_json::to_string_pretty(&msg.envelope)?);
+            println!("{}", clean_lines(&serde_json::to_string_pretty(&msg.envelope)?));
             for a in msg.attachments {
-                println!("příloha: {} ({} B)", a.file_name, a.content.len());
+                println!("příloha: {} ({} B)", clean(&a.file_name), a.content.len());
             }
         }
     }

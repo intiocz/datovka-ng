@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../data/app_state.dart';
 import '../data/models.dart';
+import '../data/safe_name.dart';
 import '../data/user_error.dart';
 import '../theme.dart';
 import 'app_scope.dart';
@@ -313,7 +314,9 @@ Future<void> _runAction(BuildContext context, Message m, _Action a) async {
       for (final att in atts) {
         final from = s.attachmentFile(m, att);
         if (from == null) continue;
-        await File(from).copy('$dir${Platform.pathSeparator}${att.name}');
+        // The name is the sender's: it must not lead out of the folder
+        // or replace a file that is already there.
+        await File(from).copy(freePath(dir, safeFileName(att.name)));
         saved++;
       }
       messenger.showSnackBar(

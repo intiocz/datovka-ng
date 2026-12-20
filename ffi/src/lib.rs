@@ -38,6 +38,16 @@ fn respond(r: Result<Value, String>) -> *mut c_char {
         .into_raw()
 }
 
+/// Runs the body of a `dk_*` function. A panic must not cross into the
+/// app: unwinding out of `extern "C"` ends the whole process, so it comes
+/// back as an ordinary error.
+fn guarded(f: impl FnOnce() -> Result<Value, String>) -> *mut c_char {
+    respond(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .unwrap_or_else(|_| Err("vnitřní chyba jádra, akce se nedokončila".into())),
+    )
+}
+
 fn store(dir: *const c_char) -> Result<LegacyStore, String> {
     let dir = arg(dir)?;
     let dir = if dir.is_empty() {
@@ -64,7 +74,7 @@ pub extern "C" fn dk_free(p: *mut c_char) {
 /// Accounts with box details. `dir` empty means `~/.dsgui`.
 #[no_mangle]
 pub extern "C" fn dk_accounts(dir: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let mut out = Vec::new();
         for a in s.accounts().map_err(e)? {
@@ -76,30 +86,30 @@ pub extern "C" fn dk_accounts(dir: *const c_char) -> *mut c_char {
             ));
         }
         Ok(json!({ "dir": s.dir(), "accounts": out }))
-    })())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn dk_messages(dir: *const c_char, username: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         Ok(serde_json::to_value(s.messages(&acc).map_err(e)?).map_err(e)?)
-    })())
+    })
 }
 
 /// Filtered page of messages plus unread counts and contacts.
 /// `spec` is JSON (`usernames`, `folder`, `query`, `from`, `to`, `limit`, …).
 #[no_mangle]
 pub extern "C" fn dk_message_query(dir: *const c_char, spec: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let spec: Value = serde_json::from_str(&arg(spec)?).map_err(e)?;
         let accounts = s.accounts().map_err(e)?;
         let filter = datovka_core::legacy::query::MessageFilter::from_json(&spec);
         let page = s.query_messages(&accounts, &filter).map_err(e)?;
         Ok(serde_json::to_value(page).map_err(e)?)
-    })())
+    })
 }
 
 /// `op` is `status`, `acquire`, `take`, `refresh`, or `release`.
@@ -110,7 +120,7 @@ pub extern "C" fn dk_lock(
     op: *const c_char,
     device: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let op = arg(op)?;
         let device = arg(device)?;
@@ -151,7 +161,7 @@ pub extern "C" fn dk_lock(
             }
             _ => Err("neznámá operace zámku".into()),
         }
-    })())
+    })
 }
 
 #[no_mangle]
@@ -160,11 +170,11 @@ pub extern "C" fn dk_attachments(
     username: *const c_char,
     dm_id: i64,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         Ok(serde_json::to_value(s.attachments(&acc, dm_id).map_err(e)?).map_err(e)?)
-    })())
+    })
 }
 
 /// Writes an attachment to `out_path`.
@@ -176,14 +186,14 @@ pub extern "C" fn dk_save_attachment(
     id: i64,
     out_path: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let data = s.attachment_content(&acc, dm_id, id).map_err(e)?;
         let out = arg(out_path)?;
         std::fs::write(&out, data).map_err(e)?;
         Ok(json!(out))
-    })())
+    })
 }
 
 /// Writes the signed message (ZFO) to `out_path`.
@@ -194,7 +204,7 @@ pub extern "C" fn dk_save_zfo(
     dm_id: i64,
     out_path: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let data = s
@@ -204,7 +214,7 @@ pub extern "C" fn dk_save_zfo(
         let out = arg(out_path)?;
         std::fs::write(&out, data).map_err(e)?;
         Ok(json!(out))
-    })())
+    })
 }
 
 /// Sets the local read flag. Fails without writing when another device holds
@@ -217,7 +227,7 @@ pub extern "C" fn dk_set_read(
     read: bool,
     device: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         match lock::acquire(s.dir(), &arg(device)?).map_err(e)? {
@@ -230,7 +240,7 @@ pub extern "C" fn dk_set_read(
                 i.device
             )),
         }
-    })())
+    })
 }
 
 /// One runtime for the whole process: HTTP connection pools and cookie
@@ -290,7 +300,7 @@ fn unlocked(acc: &LegacyAccount) -> Result<LegacyAccount, String> {
 /// Checks and remembers the PIN for decrypting stored passwords.
 #[no_mangle]
 pub extern "C" fn dk_set_pin(dir: *const c_char, value: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let text = std::fs::read_to_string(s.dir().join("dsgui.conf")).map_err(e)?;
         let value = arg(value)?;
@@ -299,7 +309,7 @@ pub extern "C" fn dk_set_pin(dir: *const c_char, value: *const c_char) -> *mut c
             *pin().lock().unwrap() = Some(value);
         }
         Ok(json!(ok))
-    })())
+    })
 }
 
 /// Client for an account: its interactive session, or stored password.
@@ -358,7 +368,7 @@ fn sync(
     sent_only: bool,
 ) -> *mut c_char {
     use datovka_core::legacy::sync::{sync_sent, sync_with};
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         // Another computer or the phone may be writing. Wait, then download.
@@ -381,7 +391,7 @@ fn sync(
                 i.device
             )),
         }
-    })())
+    })
 }
 
 /// Searches the ISDS data box directory, logged in as `username`.
@@ -396,7 +406,7 @@ pub extern "C" fn dk_search(
     page: i64,
 ) -> *mut c_char {
     use datovka_core::isds::SearchType;
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let client = client(&acc)?;
@@ -412,7 +422,7 @@ pub extern "C" fn dk_search(
             block_on(client.search_boxes(&text, kind, authorities_only, page.max(0) as u32))?
                 .map_err(e)?;
         Ok(serde_json::to_value(page).map_err(e)?)
-    })())
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -484,7 +494,7 @@ pub extern "C" fn dk_send(
     request: *const c_char,
 ) -> *mut c_char {
     use datovka_core::isds::{mime_for, OutgoingFile};
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let req: SendRequest = serde_json::from_str(&arg(request)?).map_err(e)?;
@@ -535,7 +545,7 @@ pub extern "C" fn dk_send(
         }
         .map_err(|err| session_err(&acc, err))?;
         Ok(json!(dm_id))
-    })())
+    })
 }
 
 /// Checks the files of a message against the ISDS rules before sending.
@@ -544,7 +554,7 @@ pub extern "C" fn dk_send(
 /// goes as a high-volume message.
 #[no_mangle]
 pub extern "C" fn dk_check_files(request: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let req: Value = serde_json::from_str(&arg(request)?).map_err(e)?;
         let files: Vec<String> = req
             .get("files")
@@ -555,7 +565,7 @@ pub extern "C" fn dk_check_files(request: *const c_char) -> *mut c_char {
         let paths: Vec<_> = files.iter().map(std::path::Path::new).collect();
         let report = datovka_core::isds::rules::check_files(&paths, recipients);
         Ok(serde_json::to_value(report).map_err(e)?)
-    })())
+    })
 }
 
 fn step(s: LoginStep) -> Value {
@@ -572,7 +582,7 @@ pub extern "C" fn dk_login_password(
     username: *const c_char,
     password: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = unlocked(&s.account(&arg(username)?).map_err(e)?)?;
         let typed = arg(password)?;
@@ -597,7 +607,7 @@ pub extern "C" fn dk_login_password(
             && datovka_core::legacy::secrets::set_password(&acc.username, acc.test_env, &typed)
                 .is_ok();
         Ok(json!({ "stored": stored }))
-    })())
+    })
 }
 
 /// Password + code login. `code` empty with `sms` asks ISDS to send an SMS.
@@ -610,7 +620,7 @@ pub extern "C" fn dk_login_otp(
     code: *const c_char,
     sms: bool,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let typed = arg(password)?;
@@ -635,14 +645,14 @@ pub extern "C" fn dk_login_otp(
             sessions().lock().unwrap().insert(acc.username.clone(), c);
         }
         Ok(step(st))
-    })())
+    })
 }
 
 /// Starts a mobile key login with the communication code from `dsgui.conf`;
 /// ISDS sends a push to the phone. Poll with [`dk_login_mep_poll`].
 #[no_mangle]
 pub extern "C" fn dk_login_mep_start(dir: *const c_char, username: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let code = acc
@@ -653,13 +663,13 @@ pub extern "C" fn dk_login_mep_start(dir: *const c_char, username: *const c_char
             block_on(Client::login_mobile_key(&acc.username, &code, acc.test_env))?.map_err(e)?;
         pending_mep().lock().unwrap().insert(acc.username, login);
         Ok(step(LoginStep::Waiting))
-    })())
+    })
 }
 
 /// One poll of a pending mobile key login.
 #[no_mangle]
 pub extern "C" fn dk_login_mep_poll(username: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let username = arg(username)?;
         let mut login = pending_mep()
             .lock()
@@ -679,18 +689,18 @@ pub extern "C" fn dk_login_mep_poll(username: *const c_char) -> *mut c_char {
                 Ok(step(st))
             }
         }
-    })())
+    })
 }
 
 /// Cancels a pending mobile key login and forgets any session of the account.
 #[no_mangle]
 pub extern "C" fn dk_logout(username: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let username = arg(username)?;
         pending_mep().lock().unwrap().remove(&username);
         sessions().lock().unwrap().remove(&username);
         Ok(json!(true))
-    })())
+    })
 }
 
 /// Keeps the interactive session of `username` alive (`DummyOperation`,
@@ -699,7 +709,7 @@ pub extern "C" fn dk_logout(username: *const c_char) -> *mut c_char {
 /// failure keeps the session; the next call will tell.
 #[no_mangle]
 pub extern "C" fn dk_keep_alive(username: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let username = arg(username)?;
         let Some(c) = sessions().lock().unwrap().get(&username).cloned() else {
             return Ok(json!({"alive": false, "expired": true}));
@@ -712,7 +722,7 @@ pub extern "C" fn dk_keep_alive(username: *const c_char) -> *mut c_char {
             }
             Err(_) => Ok(json!({"alive": false, "expired": false})),
         }
-    })())
+    })
 }
 
 /// Usernames with a live interactive session.
@@ -735,7 +745,7 @@ pub extern "C" fn dk_op(
     op: *const c_char,
     args: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let args: Value = serde_json::from_str(&arg(args)?).map_err(e)?;
@@ -1094,11 +1104,12 @@ pub extern "C" fn dk_op(
             other => return Err(format!("neznámá operace {other}")),
         };
         Ok(v)
-    })())
+    })
 }
 
 /// Keeps the stored password in sync after a change so downloading keeps
-/// working, where it is: dsgui.conf of the original app, or the system store.
+/// working. It goes to the system store; one the original app kept readable
+/// in dsgui.conf is taken out of the file.
 fn store_new_password(s: &LegacyStore, acc: &LegacyAccount, new: &str) -> Result<(), String> {
     if acc.password.is_none() {
         return Ok(());
@@ -1123,7 +1134,7 @@ pub extern "C" fn dk_import_zfo(
     device: *const c_char,
 ) -> *mut c_char {
     use datovka_core::model::Direction;
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let data = std::fs::read(arg(path)?).map_err(e)?;
         let msg = datovka_core::zfo::parse_message(&data).map_err(e)?;
@@ -1153,7 +1164,7 @@ pub extern "C" fn dk_import_zfo(
             "zpráva {} nepatří žádné z vašich schránek",
             env.dm_id
         ))
-    })())
+    })
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<u64> {
@@ -1181,7 +1192,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<u64
 /// Copies the whole data folder into `target/DATOVKA-zaloha-<date>`.
 #[no_mangle]
 pub extern "C" fn dk_backup(dir: *const c_char, target: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let target = arg(target)?;
         // A file name ending in .zip gets one ZIP file, anything else a folder.
@@ -1194,7 +1205,7 @@ pub extern "C" fn dk_backup(dir: *const c_char, target: *const c_char) -> *mut c
         let out = std::path::Path::new(&target).join(format!("DATOVKA-zaloha-{stamp}"));
         let n = copy_dir(s.dir(), &out).map_err(e)?;
         Ok(json!({ "path": out, "files": n }))
-    })())
+    })
 }
 
 /// Replaces the data folder content with a backup. The current data are
@@ -1205,7 +1216,7 @@ pub extern "C" fn dk_restore(
     backup: *const c_char,
     device: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let picked = std::path::PathBuf::from(arg(backup)?);
         // A ZIP is unpacked next to the data first; the safety copy goes there
@@ -1240,7 +1251,7 @@ pub extern "C" fn dk_restore(
             let _ = std::fs::remove_dir_all(&unpacked);
         }
         Ok(json!({ "files": n, "safety_copy": safety }))
-    })())
+    })
 }
 
 fn chrono_like_now() -> String {
@@ -1254,7 +1265,7 @@ pub extern "C" fn dk_reorder(
     order: *const c_char,
     device: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let order: Vec<String> = serde_json::from_str(&arg(order)?).map_err(e)?;
         match lock::acquire(s.dir(), &arg(device)?).map_err(e)? {
@@ -1267,7 +1278,7 @@ pub extern "C" fn dk_reorder(
                 i.device
             )),
         }
-    })())
+    })
 }
 
 /// Message metadata and attachments for an AI analysis.
@@ -1314,12 +1325,12 @@ pub extern "C" fn dk_ai_analyze(
     dm_id: i64,
     api_key: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let (meta, files) = ai_input(&s, &acc, dm_id)?;
         block_on(datovka_core::ai::analyze(&arg(api_key)?, &meta, &files))?.map_err(e)
-    })())
+    })
 }
 
 /// Prompt for the local Claude Code CLI: attachments are written to
@@ -1331,7 +1342,7 @@ pub extern "C" fn dk_ai_cli_prompt(
     dm_id: i64,
     out_dir: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let (meta, files) = ai_input(&s, &acc, dm_id)?;
@@ -1339,7 +1350,14 @@ pub extern "C" fn dk_ai_cli_prompt(
         std::fs::create_dir_all(&out).map_err(e)?;
         let mut paths = Vec::new();
         for f in files {
-            let p = out.join(f.name.replace(['/', '\\', ':'], "_"));
+            // The name comes from the sender: no folders, no "..".
+            let name = f.name.replace(['/', '\\', ':'], "_");
+            let name = if name.chars().all(|c| c == '.' || c.is_control()) {
+                "_".to_string()
+            } else {
+                name.replace(char::is_control, "_")
+            };
+            let p = out.join(name);
             std::fs::write(&p, &f.data).map_err(e)?;
             paths.push(p.to_string_lossy().into_owned());
         }
@@ -1347,15 +1365,15 @@ pub extern "C" fn dk_ai_cli_prompt(
             "prompt": datovka_core::ai::cli_prompt(&meta, &paths),
             "files": paths,
         }))
-    })())
+    })
 }
 
 /// Extracts the JSON answer from text printed by the CLI.
 #[no_mangle]
 pub extern "C" fn dk_ai_parse_text(text: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         datovka_core::ai::json_from_text(&arg(text)?).map_err(e)
-    })())
+    })
 }
 
 /// Adds an account to `dsgui.conf`. `request` is JSON: name, username,
@@ -1367,7 +1385,7 @@ pub extern "C" fn dk_account_add(
     request: *const c_char,
     device: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let r: Value = serde_json::from_str(&arg(request)?).map_err(e)?;
         let get = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -1392,7 +1410,7 @@ pub extern "C" fn dk_account_add(
             lock::Acquire::HeldBy(i) => return Err(format!("data upravuje zařízení {}", i.device)),
         }
         Ok(json!(true))
-    })())
+    })
 }
 
 /// Changes the account's display name in `dsgui.conf` (`name=`). The official
@@ -1404,7 +1422,7 @@ pub extern "C" fn dk_account_rename(
     name: *const c_char,
     device: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let username = arg(username)?;
         let name = arg(name)?.trim().to_string();
@@ -1419,7 +1437,7 @@ pub extern "C" fn dk_account_rename(
             lock::Acquire::HeldBy(i) => return Err(format!("data upravuje zařízení {}", i.device)),
         }
         Ok(json!(true))
-    })())
+    })
 }
 
 /// Switches the account's login method. `request` is JSON: login (as in
@@ -1431,7 +1449,7 @@ pub extern "C" fn dk_account_set_login(
     request: *const c_char,
     device: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let username = arg(username)?;
         let r: Value = serde_json::from_str(&arg(request)?).map_err(e)?;
@@ -1448,7 +1466,7 @@ pub extern "C" fn dk_account_set_login(
         }
         sessions().lock().unwrap().remove(&username);
         Ok(json!(true))
-    })())
+    })
 }
 
 /// Removes an account from `dsgui.conf`; its messages stay on disk.
@@ -1458,7 +1476,7 @@ pub extern "C" fn dk_account_remove(
     username: *const c_char,
     device: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let username = arg(username)?;
         match lock::acquire(s.dir(), &arg(device)?).map_err(e)? {
@@ -1469,13 +1487,13 @@ pub extern "C" fn dk_account_remove(
         }
         sessions().lock().unwrap().remove(&username);
         Ok(json!(true))
-    })())
+    })
 }
 
 /// Mobile Datovka databases found in a folder (e.g. an unpacked transfer ZIP).
 #[no_mangle]
 pub extern "C" fn dk_mobile_scan(folder: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let dbs =
             datovka_core::legacy::mobile::scan(std::path::Path::new(&arg(folder)?)).map_err(e)?;
         Ok(json!(dbs
@@ -1487,7 +1505,7 @@ pub extern "C" fn dk_mobile_scan(folder: *const c_char) -> *mut c_char {
                 "messages": d.messages,
             }))
             .collect::<Vec<_>>()))
-    })())
+    })
 }
 
 /// Imports one mobile database into the account with the same username.
@@ -1498,7 +1516,7 @@ pub extern "C" fn dk_mobile_import(
     username: *const c_char,
     device: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let db = std::path::PathBuf::from(arg(db)?);
@@ -1515,7 +1533,7 @@ pub extern "C" fn dk_mobile_import(
             }
             lock::Acquire::HeldBy(i) => Err(format!("data upravuje zařízení {}", i.device)),
         }
-    })())
+    })
 }
 
 /// Certificate login: reads the account's PKCS#12 file (`p12file` in
@@ -1528,7 +1546,7 @@ pub extern "C" fn dk_login_cert(
     p12_path: *const c_char,
     passphrase: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = unlocked(&s.account(&arg(username)?).map_err(e)?)?;
         let path = arg(p12_path)?;
@@ -1545,7 +1563,7 @@ pub extern "C" fn dk_login_cert(
         block_on(c.owner_info())?.map_err(e)?;
         sessions().lock().unwrap().insert(acc.username.clone(), c);
         Ok(json!(true))
-    })())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1587,7 +1605,7 @@ fn rm_client(s: &LegacyStore) -> Result<records::Client, String> {
 /// `{"url", "configured", "encrypted", "token_available"}`.
 #[no_mangle]
 pub extern "C" fn dk_rm_settings_get(dir: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let set = records::load_settings(s.dir()).map_err(e)?;
         let pin = pin().lock().unwrap().clone();
@@ -1598,7 +1616,7 @@ pub extern "C" fn dk_rm_settings_get(dir: *const c_char) -> *mut c_char {
             "encrypted": set.encrypted(),
             "token_available": available,
         }))
-    })())
+    })
 }
 
 /// Saves `{"url", "token"}` into `[records_management]` of dsgui.conf
@@ -1607,7 +1625,7 @@ pub extern "C" fn dk_rm_settings_get(dir: *const c_char) -> *mut c_char {
 /// dropped when the URL changes, as the original does.
 #[no_mangle]
 pub extern "C" fn dk_rm_settings_set(dir: *const c_char, json: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let v: Value = serde_json::from_str(&arg(json)?).map_err(e)?;
         let url = v["url"].as_str().unwrap_or("").trim().to_string();
@@ -1630,7 +1648,7 @@ pub extern "C" fn dk_rm_settings_set(dir: *const c_char, json: *const c_char) ->
             records::db_clear(s.dir(), false).map_err(e)?;
         }
         Ok(json!(true))
-    })())
+    })
 }
 
 /// Calls `service_info` with the saved settings; returns
@@ -1638,14 +1656,14 @@ pub extern "C" fn dk_rm_settings_set(dir: *const c_char, json: *const c_char) ->
 /// records_management.db. Blocking.
 #[no_mangle]
 pub extern "C" fn dk_rm_info(dir: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let c = rm_client(&s)?;
         let info = block_on(c.service_info())?.map_err(e)?;
         let url = records::load_settings(s.dir()).map_err(e)?.url;
         records::db_set_service_info(s.dir(), &url, &info).map_err(e)?;
         serde_json::to_value(&info).map_err(e)
-    })())
+    })
 }
 
 /// Calls `upload_hierarchy`; returns the root node
@@ -1653,12 +1671,12 @@ pub extern "C" fn dk_rm_info(dir: *const c_char) -> *mut c_char {
 /// Blocking.
 #[no_mangle]
 pub extern "C" fn dk_rm_hierarchy(dir: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let c = rm_client(&s)?;
         let root = block_on(c.upload_hierarchy())?.map_err(e)?;
         serde_json::to_value(&root).map_err(e)
-    })())
+    })
 }
 
 /// Uploads the signed message (ZFO) as `DDZ_<id>.zfo` / `ODZ_<id>.zfo`
@@ -1672,7 +1690,7 @@ pub extern "C" fn dk_rm_upload(
     dm_id: i64,
     node_ids_json: *const c_char,
 ) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let acc = s.account(&arg(username)?).map_err(e)?;
         let ids: Vec<String> = serde_json::from_str(&arg(node_ids_json)?).map_err(e)?;
@@ -1706,7 +1724,7 @@ pub extern "C" fn dk_rm_upload(
             records::db_set_locations(s.dir(), dm_id, &r.locations).map_err(e)?;
         }
         Ok(json!({ "id": id, "file_name": name, "locations": r.locations }))
-    })())
+    })
 }
 
 /// Asks `stored_files` where the messages `dm_ids_json` (JSON array of
@@ -1714,7 +1732,7 @@ pub extern "C" fn dk_rm_upload(
 /// `[{"dm_id", "locations"}]` (empty locations = not stored). Blocking.
 #[no_mangle]
 pub extern "C" fn dk_rm_stored(dir: *const c_char, dm_ids_json: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let s = store(dir)?;
         let ids: Vec<i64> = serde_json::from_str(&arg(dm_ids_json)?).map_err(e)?;
         if ids.is_empty() {
@@ -1729,14 +1747,14 @@ pub extern "C" fn dk_rm_stored(dir: *const c_char, dm_ids_json: *const c_char) -
             .iter()
             .map(|en| json!({ "dm_id": en.dm_id, "locations": en.locations }))
             .collect::<Vec<_>>()))
-    })())
+    })
 }
 
 /// Android: the key for the passwords file (hex of 32 bytes, kept by the
 /// app in the Android Keystore) and the file in the app's own storage.
 #[no_mangle]
 pub extern "C" fn dk_secret_key(key: *const c_char, path: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let hex = arg(key)?;
         let raw: Vec<u8> = (0..hex.len())
             .step_by(2)
@@ -1749,35 +1767,35 @@ pub extern "C" fn dk_secret_key(key: *const c_char, path: *const c_char) -> *mut
         #[cfg(not(target_os = "android"))]
         let _ = (key, path);
         Ok(json!(true))
-    })())
+    })
 }
 
 /// A secret of this device (an API key) from the system store, or null.
 #[no_mangle]
 pub extern "C" fn dk_secret_get(name: *const c_char) -> *mut c_char {
-    respond((|| Ok(json!(datovka_core::legacy::secrets::app_secret(&arg(name)?))))())
+    guarded(|| Ok(json!(datovka_core::legacy::secrets::app_secret(&arg(name)?))))
 }
 
 /// Stores a secret of this device; an empty value deletes it.
 #[no_mangle]
 pub extern "C" fn dk_secret_set(name: *const c_char, value: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         datovka_core::legacy::secrets::set_app_secret(&arg(name)?, &arg(value)?).map_err(e)?;
         Ok(json!(true))
-    })())
+    })
 }
 
 /// Sets the proxy URL for all connections (empty = system settings).
 #[no_mangle]
 pub extern "C" fn dk_set_proxy(url: *const c_char) -> *mut c_char {
-    respond((|| {
+    guarded(|| {
         let url = arg(url)?;
         if !url.trim().is_empty() {
             reqwest_check(&url)?;
         }
         datovka_core::set_proxy(Some(url));
         Ok(json!(true))
-    })())
+    })
 }
 
 fn reqwest_check(url: &str) -> Result<(), String> {

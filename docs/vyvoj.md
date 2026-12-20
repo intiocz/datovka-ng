@@ -106,6 +106,16 @@ jobs); s Macem jde `DatovkaNG-macos.zip` sestavit i lokálně
 `ANDROID_KEYSTORE_B64` a `ANDROID_KEY_PASSWORD` (originál je mimo repozitář
 v `~/.android-release/datovka-ng.jks`, heslo v Klíčence „Datovka NG Android
 podpisový klíč“); bez stejného klíče se nová verze nenainstaluje přes starou.
+K balíčkům patří `SHA256SUMS` (otisky balíčků pod řádkem `# Datovka NG <značka>`)
+a `SHA256SUMS.sig`, jeho podpis klíčem vydání. Aplikace má veřejnou část klíče
+v sobě (`releaseKeyModulus` v `app/lib/data/updates.dart`) a aktualizaci
+nainstaluje jen s platným podpisem a shodným otiskem, ať je repozitář vydání
+nastavený jakkoli; vydání bez nich nabídne jen ke stažení ze stránky. Klíč je
+v secrets jako `RELEASE_SIGNING_KEY` (originál mimo repozitář
+v `~/.config/datovka-ng/release-signing-key.pem`). Ručně založené vydání
+podepíše `scripts/sign-release.sh <značka> dist` a oba soubory se přiloží
+k balíčkům. Akce třetích stran i Flutter jsou ve workflow připnuté na commit;
+novější verze se bere změnou toho commitu.
 Verze ve značce má odpovídat `version:`
 v `app/pubspec.yaml` a `appVersion` v `app/lib/data/updates.dart`. Aplikace
 porovná značku nejnovějšího vydání se svou verzí a nabídne aktualizaci.

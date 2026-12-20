@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:datovka/data/ai.dart';
 import 'package:datovka/data/models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -95,6 +97,43 @@ void main() {
     expect(ics, contains(r'Úhrada\, včetně'));
     expect(ics, contains(r'Výzva\; k úhradě'));
     expect(ics.split('\r\n').where((l) => l == 'BEGIN:VEVENT'), hasLength(2));
+  });
+
+  test('text from a message cannot add calendar lines of its own', () {
+    final m = Message(
+      boxId: 'abc',
+      dmId: '123',
+      direction: Direction.received,
+      subject: 'Výzva\rBEGIN:VALARM',
+      counterparty: 'Úřad',
+      counterpartyAddress: '',
+      delivered: DateTime(2026, 10, 1),
+    );
+    final r = AiResult.fromJson({
+      'summary': '',
+      'events': [
+        {
+          'title': 'Jednání\r\nATTENDEE:mailto:x@example.com\x1b[0m',
+          'date': '2026-11-03',
+          'time': '09:30\r\nX-EVIL:1',
+          'end_time': '25:99',
+          'kind': 'jednani',
+          'location': 'Brno\rX-LOC:1',
+          'description': 'a' * 300,
+          'source': '',
+        },
+      ],
+    });
+    final ics = buildIcs(m, r.events);
+    final lines = ics.split('\r\n');
+    expect(ics.replaceAll('\r\n', '').contains('\r'), isFalse);
+    expect(ics.contains('\x1b'), isFalse);
+    for (final bad in ['ATTENDEE', 'X-EVIL', 'X-LOC', 'BEGIN:VALARM']) {
+      expect(lines.where((l) => l.startsWith(bad)), isEmpty, reason: bad);
+    }
+    // A time that is not HH:MM makes an all-day event.
+    expect(ics, contains('DTSTART;VALUE=DATE:20261103'));
+    expect(lines.every((l) => utf8.encode(l).length <= 75), isTrue);
   });
 
   test('the phone calendar gets deadlines a day early with a reminder', () {

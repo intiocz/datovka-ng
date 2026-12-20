@@ -74,9 +74,20 @@ class MainActivity : FlutterFragmentActivity() {
         return key
     }
 
+    /// The file to hand to another app. Only what lies in the cache folder
+    /// "share" goes out, whatever path arrives (links and ".." resolved).
+    private fun shared(path: String): File {
+        val root = File(cacheDir, "share").canonicalFile
+        val file = File(path).canonicalFile
+        require(file.path.startsWith(root.path + File.separator)) {
+            "Soubor není ve složce pro sdílení."
+        }
+        return file
+    }
+
     /// Opens a file of the app in another app, or offers it for sharing.
     private fun open(path: String, share: Boolean): Boolean {
-        val file = File(path)
+        val file = shared(path)
         val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
         val type = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
@@ -98,7 +109,8 @@ class MainActivity : FlutterFragmentActivity() {
     /// that lets this app install packages. Android itself refuses an APK
     /// signed with another key.
     private fun installApk(path: String): String {
-        val info = packageManager.getPackageArchiveInfo(path, 0)
+        val apk = shared(path)
+        val info = packageManager.getPackageArchiveInfo(apk.path, 0)
         if (info?.packageName != packageName) return "foreign"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !packageManager.canRequestPackageInstalls()
@@ -111,7 +123,7 @@ class MainActivity : FlutterFragmentActivity() {
             )
             return "permission"
         }
-        val uri = FileProvider.getUriForFile(this, "$packageName.files", File(path))
+        val uri = FileProvider.getUriForFile(this, "$packageName.files", apk)
         startActivity(
             Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, "application/vnd.android.package-archive")

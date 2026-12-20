@@ -2,15 +2,18 @@ import 'dart:convert';
 import 'dart:ffi' show Abi;
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../ui/release_notes.dart';
+import 'core_bridge.dart';
 import 'user_error.dart';
+import 'windows_shell.dart';
 
 /// Version shown to people and compared with GitHub releases.
 /// Keep it the same as `version:` in pubspec.yaml (the part before +).
-const appVersion = '1.0.8';
+const appVersion = '1.0.9';
 
 /// Tests turn this off so a run never calls GitHub.
 bool checkUpdatesOnStart = true;
@@ -50,12 +53,18 @@ class ReleaseInfo {
   final String? assetUrl;
   final String? assetName;
 
+  /// The list of package hashes and its signature (see [releaseSums]).
+  final String? sumsUrl;
+  final String? signatureUrl;
+
   const ReleaseInfo({
     required this.version,
     required this.notes,
     required this.page,
     this.assetUrl,
     this.assetName,
+    this.sumsUrl,
+    this.signatureUrl,
   });
 }
 
@@ -137,6 +146,8 @@ String nendeLink(String place) {
 }
 
 Future<void> openLink(String url) async {
+  // Only web pages; the address of a release comes from the network.
+  if (!url.startsWith('https://')) return;
   if (Platform.isIOS) {
     try {
       await _channel.invokeMethod('open', url);
@@ -145,11 +156,11 @@ Future<void> openLink(String url) async {
     }
     return;
   }
-  final cmd = Platform.isMacOS
-      ? ['open', url]
-      : Platform.isWindows
-      ? ['cmd', '/c', 'start', '', url]
-      : ['xdg-open', url];
+  if (Platform.isWindows) {
+    windowsShellOpen(url);
+    return;
+  }
+  final cmd = Platform.isMacOS ? ['open', url] : ['xdg-open', url];
   await Process.run(cmd.first, cmd.skip(1).toList());
 }
 
@@ -163,20 +174,96 @@ const androidReleaseAsset = 'DatovkaNG-android.apk';
 /// AppImage for this processor (`x86_64` or `aarch64`).
 String appImageAsset(String arch) => 'DatovkaNG-linux-$arch.AppImage';
 
-/// Název balíčku z vydání pro tento systém. Napřed přesný název, pak záloha.
+/// SHA-256 of every package of a release, one `<hash>  <name>` per line
+/// under a first line `# Datovka NG v<version>`, and its signature made
+/// with the release key (RSA, PKCS#1 v1.5, SHA-256).
+const releaseSums = 'SHA256SUMS';
+const releaseSignature = 'SHA256SUMS.sig';
+
+/// Public part of the release key (modulus, hex; exponent 65537). The
+/// private part signs [releaseSums] when a release is published. A package
+/// without a valid signature is never installed, whichever repository the
+/// update came from.
+const releaseKeyModulus =
+    '91de8e4e7ebf108bc15651a4e43944fb2f4e8131d06f75d85a6518c935cede4e'
+    '365834abbdfca19c99ca99bc50248e217cd8c11088e12bb4b5919481fa8cd0d7'
+    '886dd396600b6dfcab24923304f8e05a3b0c94d7f1099c2e0dba49ef87d36d74'
+    '0f6f816e7eed8f6a2796022105841b856c294d28c77ebe8bafb66af5de09adc3'
+    '5e165bf4f291f70a4c318092c3d159f223006b78400c12884c68b2ffd3981b2e'
+    'f3c118398e88c4369c8488d2e147f4db37864b3f9113ea351c2ab65a6c892537'
+    'f99c60cbdf74f48a78f4963a0a8faf4df9fb206a74af25938440fecd78f4fd70'
+    '2f6661e1fe44f0da9f9dd081f06425e110ded793fa2d79c2fe029fcce14b5dc2'
+    '3d828ab9792ca4f9a1e9c0d9526829643eb892b236d852676bafbe422fed188c'
+    '8389d3fcfb6a8ed213b3187f7f860d2f2a6d28cd7cbd8615cc478b9c67a491f5'
+    '61dd418b650806ef1fda6994368f70f316651f826bf07610c094c0bb3e9f2d67'
+    '02409afc715b8302c4fec4d191189e254b6607f51e51b672150d98f1e4475723';
+
+/// Whether [signature] is the release key's signature of [data].
+bool releaseSignatureValid(
+  List<int> data,
+  List<int> signature, {
+  String modulus = releaseKeyModulus,
+}) {
+  final n = BigInt.parse(modulus, radix: 16);
+  final size = (n.bitLength + 7) ~/ 8;
+  if (signature.length != size) return false;
+  var s = BigInt.zero;
+  for (final b in signature) {
+    s = (s << 8) | BigInt.from(b);
+  }
+  if (s >= n) return false;
+  var m = s.modPow(BigInt.from(65537), n);
+  final got = List<int>.filled(size, 0);
+  for (var i = size - 1; i >= 0; i--) {
+    got[i] = (m & BigInt.from(0xff)).toInt();
+    m >>= 8;
+  }
+  // The whole padded block is built and compared, never parsed.
+  const sha256Info = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, //
+    0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+  ];
+  final hash = sha256.convert(data).bytes;
+  final want = [
+    0x00,
+    0x01,
+    ...List.filled(size - 3 - sha256Info.length - hash.length, 0xff),
+    0x00,
+    ...sha256Info,
+    ...hash,
+  ];
+  var diff = 0;
+  for (var i = 0; i < size; i++) {
+    diff |= got[i] ^ want[i];
+  }
+  return diff == 0;
+}
+
+/// SHA-256 (hex) of [asset] from the text of [releaseSums], null when the
+/// list is for another version or does not name the package.
+String? releaseDigest(
+  String sums, {
+  required String version,
+  required String asset,
+}) {
+  final lines = sums.split(RegExp(r'\r?\n'));
+  final head = RegExp(r'^# Datovka NG [vV]?(\S+)$').firstMatch(lines.first.trim());
+  if (head == null || head[1] != version) return null;
+  for (final line in lines.skip(1)) {
+    final m = RegExp(r'^([0-9a-fA-F]{64}) [ *](.+)$').firstMatch(line.trim());
+    if (m != null && m[2] == asset) return m[1]!.toLowerCase();
+  }
+  return null;
+}
+
+/// Název balíčku z vydání pro tento systém; jen přesný název z našich vydání.
 String? releaseAssetName(Iterable<String> names, {required String platform}) {
   final list = names.toList();
   if (platform == 'macos') {
     if (list.contains(macReleaseAsset)) return macReleaseAsset;
-    for (final n in list) {
-      if (n.endsWith('.zip') && n.toLowerCase().contains('mac')) return n;
-    }
   }
   if (platform == 'linux') {
     if (list.contains(linuxReleaseAsset)) return linuxReleaseAsset;
-    for (final n in list) {
-      if (n.endsWith('.deb') && !n.contains('arm64')) return n;
-    }
   }
   // An ARM computer never gets the Intel package.
   if (platform == 'linux-arm64') {
@@ -189,15 +276,9 @@ String? releaseAssetName(Iterable<String> names, {required String platform}) {
   }
   if (platform == 'android') {
     if (list.contains(androidReleaseAsset)) return androidReleaseAsset;
-    for (final n in list) {
-      if (n.endsWith('.apk')) return n;
-    }
   }
   if (platform == 'windows') {
     if (list.contains(windowsReleaseAsset)) return windowsReleaseAsset;
-    for (final n in list) {
-      if (n.endsWith('.zip') && n.toLowerCase().contains('win')) return n;
-    }
   }
   return null;
 }
@@ -259,20 +340,25 @@ Future<ReleaseInfo?> newerRelease() async {
     final assets = body['assets'];
     final list = assets is List ? assets : const [];
     final name = _wantedAsset(list);
-    String? url;
-    if (name != null) {
+    String? link(String? wanted) {
+      if (wanted == null) return null;
       for (final a in list) {
-        if (a is Map && a['name'] == name) {
-          url = a['browser_download_url'] as String?;
+        if (a is Map && a['name'] == wanted) {
+          final u = a['browser_download_url'];
+          if (u is String && u.startsWith('https://')) return u;
         }
       }
+      return null;
     }
+
     return ReleaseInfo(
       version: tag.replaceFirst(RegExp(r'^[vV]'), ''),
       notes: '${body['body'] ?? ''}'.trim(),
       page: '${body['html_url'] ?? 'https://github.com/$repo/releases'}',
-      assetUrl: url,
+      assetUrl: link(name),
       assetName: name,
+      sumsUrl: link(releaseSums),
+      signatureUrl: link(releaseSignature),
     );
   } on UserError {
     rethrow;
@@ -283,8 +369,13 @@ Future<ReleaseInfo?> newerRelease() async {
   }
 }
 
-/// Whether this app can replace itself with [info]; an iPhone cannot.
-bool canInstall(ReleaseInfo info) => info.assetUrl != null && !Platform.isIOS;
+/// Whether this app can replace itself with [info]; an iPhone cannot, and
+/// neither can a release without the signed list of hashes.
+bool canInstall(ReleaseInfo info) =>
+    info.assetUrl != null &&
+    info.sumsUrl != null &&
+    info.signatureUrl != null &&
+    !Platform.isIOS;
 
 /// At launch: offers a newer package in a dialog, and says nothing when
 /// there is none or GitHub is not reachable.
@@ -343,17 +434,62 @@ Future<void> offerUpdate(BuildContext context) async {
 /// app quits and starts again as the new version; on Android the system asks
 /// to confirm the installation. Errors are thrown as [UserError].
 Future<void> installRelease(ReleaseInfo info) async {
-  final file = File('${Directory.systemTemp.path}/${info.assetName}');
+  if (!canInstall(info)) {
+    throw UserError(
+      'Vydání nemá podepsaný seznam balíčků, proto se samo nenainstaluje. '
+      'Stáhněte ho ručně ze stránky vydání.',
+    );
+  }
+  // A folder of its own with a random name, open to this user only; a fixed
+  // name in a shared /tmp could be prepared or swapped by another user.
+  // Android keeps the package where its installer may read it.
+  final dir = Platform.isAndroid
+      ? await Directory(CoreBridge.androidShareDir).create(recursive: true)
+      : await Directory.systemTemp.createTemp('datovka-ng-');
+  final file = File('${dir.path}${Platform.pathSeparator}${info.assetName}');
+  void tidy() {
+    try {
+      if (Platform.isAndroid) {
+        if (file.existsSync()) file.deleteSync();
+      } else if (dir.existsSync()) {
+        dir.deleteSync(recursive: true);
+      }
+    } on Object {
+      // Only tidying up.
+    }
+  }
+
   final client = HttpClient();
   try {
+    final sums = await _download(client, info.sumsUrl!);
+    final signature = await _download(client, info.signatureUrl!);
+    final wanted = releaseSignatureValid(sums, signature)
+        ? releaseDigest(
+            utf8.decode(sums, allowMalformed: true),
+            version: info.version,
+            asset: info.assetName!,
+          )
+        : null;
+    if (wanted == null) {
+      throw UserError(
+        'Vydání nemá platný podpis vydavatele Datovky NG, instalace se zrušila.',
+      );
+    }
     final req = await client.getUrl(Uri.parse(info.assetUrl!));
     req.headers.set(HttpHeaders.userAgentHeader, 'DatovkaNG/$appVersion');
     final res = await req.close();
     if (res.statusCode != 200) {
       throw UserError('Stažení skončilo chybou ${res.statusCode}.');
     }
-    final sink = file.openWrite();
-    await res.pipe(sink);
+    if (file.existsSync()) file.deleteSync();
+    file.createSync(exclusive: true);
+    await res.pipe(file.openWrite());
+    final got = (await sha256.bind(file.openRead()).first).toString();
+    if (got != wanted) {
+      throw UserError(
+        'Stažený balíček neodpovídá podepsanému otisku, instalace se zrušila.',
+      );
+    }
     if (Platform.isAndroid && file.path.endsWith('.apk')) {
       await _installApk(file);
     } else if (Platform.isLinux &&
@@ -368,12 +504,31 @@ Future<void> installRelease(ReleaseInfo info) async {
     } else if (Platform.isLinux && file.path.endsWith('.deb')) {
       await _installDeb(file);
     }
+    if (!Platform.isAndroid) tidy();
   } on Object {
-    if (file.existsSync()) file.deleteSync();
+    tidy();
     rethrow;
   } finally {
     client.close(force: true);
   }
+}
+
+/// A small file of a release (the list of hashes, its signature).
+Future<List<int>> _download(HttpClient client, String url) async {
+  final req = await client.getUrl(Uri.parse(url));
+  req.headers.set(HttpHeaders.userAgentHeader, 'DatovkaNG/$appVersion');
+  final res = await req.close().timeout(const Duration(seconds: 30));
+  if (res.statusCode != 200) {
+    throw UserError('Stažení skončilo chybou ${res.statusCode}.');
+  }
+  final out = <int>[];
+  await for (final chunk in res) {
+    out.addAll(chunk);
+    if (out.length > 1 << 20) {
+      throw UserError('Seznam balíčků vydání je nečekaně velký.');
+    }
+  }
+  return out;
 }
 
 String _sh(String s) => "'${s.replaceAll("'", "'\\''")}'";
@@ -407,7 +562,7 @@ Future<void> _installMac(File zip) async {
 sleep 1
 rm -rf ${_sh(bundle)}
 ditto ${_sh(app)} ${_sh(bundle)}
-rm -rf ${_sh(stage.path)} ${_sh(zip.path)}
+rm -rf ${_sh(stage.path)} ${_sh(zip.parent.path)}
 open ${_sh(bundle)}
 ''');
   await Process.start('/bin/sh', [
@@ -436,7 +591,7 @@ Future<void> _installWindows(File zip) async {
 Start-Sleep -Seconds 2
 Copy-Item -Path ${_ps('${stage.path}\\*')} -Destination ${_ps(dir)} -Recurse -Force
 Remove-Item -LiteralPath ${_ps(stage.path)} -Recurse -Force
-Remove-Item -LiteralPath ${_ps(zip.path)} -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath ${_ps(zip.parent.path)} -Recurse -Force -ErrorAction SilentlyContinue
 Start-Process -FilePath ${_ps(exe)}
 Remove-Item -LiteralPath ${_ps(script.path)} -Force
 ''');
@@ -511,7 +666,7 @@ Future<void> _installAppImage(File download, String target) async {
 void removeUpdateLeftovers() {
   if (!Platform.isAndroid) return;
   try {
-    final f = File('${Directory.systemTemp.path}/$androidReleaseAsset');
+    final f = File('${CoreBridge.androidShareDir}/$androidReleaseAsset');
     if (f.existsSync()) f.deleteSync();
   } on Object {
     // Only tidying up.
@@ -525,5 +680,4 @@ Future<void> _installDeb(File deb) async {
       'Instalace se nepovedla: ${(r.stderr as String).trim()}',
     );
   }
-  if (deb.existsSync()) deb.deleteSync();
 }

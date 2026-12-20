@@ -15,8 +15,20 @@ fn err(msg: &str) -> Error {
     Error::Zfo(msg.to_string())
 }
 
+/// Deepest nesting of indefinite-length values and of constructed OCTET
+/// STRINGs. Real CMS from ISDS stays under ten; without a limit two bytes of
+/// input per level would overflow the stack.
+const MAX_DEPTH: usize = 64;
+
 /// Reads one TLV from `data`, returns it and the total number of bytes consumed.
 pub(crate) fn read(data: &[u8]) -> Result<(Tlv<'_>, usize)> {
+    read_at(data, 0)
+}
+
+fn read_at(data: &[u8], depth: usize) -> Result<(Tlv<'_>, usize)> {
+    if depth > MAX_DEPTH {
+        return Err(err("příliš hluboké zanoření"));
+    }
     let &first = data.first().ok_or_else(|| err("neočekávaný konec dat"))?;
     if first & 0x1f == 0x1f {
         return Err(err("vícebajtové tagy nejsou podporovány"));
@@ -33,7 +45,7 @@ pub(crate) fn read(data: &[u8]) -> Result<(Tlv<'_>, usize)> {
         loop {
             match data.get(pos..pos + 2) {
                 Some([0, 0]) => break,
-                Some(_) => pos += read(&data[pos..])?.1,
+                Some(_) => pos += read_at(&data[pos..], depth + 1)?.1,
                 None => return Err(err("chybí konec neurčité délky")),
             }
         }
@@ -55,8 +67,11 @@ pub(crate) fn read(data: &[u8]) -> Result<(Tlv<'_>, usize)> {
         pos += n;
         bytes.iter().fold(0usize, |acc, b| (acc << 8) | *b as usize)
     };
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| err("obsah přesahuje data"))?;
     let content = data
-        .get(pos..pos + len)
+        .get(pos..end)
         .ok_or_else(|| err("obsah přesahuje data"))?;
     Ok((
         Tlv {
@@ -64,7 +79,7 @@ pub(crate) fn read(data: &[u8]) -> Result<(Tlv<'_>, usize)> {
             constructed,
             content,
         },
-        pos + len,
+        end,
     ))
 }
 
@@ -95,6 +110,13 @@ pub(crate) fn children_raw(content: &[u8]) -> Result<Vec<(Tlv<'_>, &[u8])>> {
 
 /// Value of an OCTET STRING, concatenating segments of the constructed form.
 pub(crate) fn octets(t: &Tlv) -> Result<Vec<u8>> {
+    octets_at(t, 0)
+}
+
+fn octets_at(t: &Tlv, depth: usize) -> Result<Vec<u8>> {
+    if depth > MAX_DEPTH {
+        return Err(err("příliš hluboké zanoření"));
+    }
     if t.tag & 0x1f != 0x04 {
         return Err(err("očekáván OCTET STRING"));
     }
@@ -103,7 +125,7 @@ pub(crate) fn octets(t: &Tlv) -> Result<Vec<u8>> {
     }
     let mut out = Vec::new();
     for c in children(t.content)? {
-        out.extend(octets(&c)?);
+        out.extend(octets_at(&c, depth + 1)?);
     }
     Ok(out)
 }
@@ -129,6 +151,17 @@ pub(crate) fn signed_data_content(der: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_crash() {
+        let mut deep = [0x30u8, 0x80].repeat(200_000);
+        deep.extend([0u8, 0].repeat(200_000));
+        assert!(read(&deep).is_err());
+        let mut strings = [0x24u8, 0x80].repeat(200_000);
+        strings.extend([0u8, 0].repeat(200_000));
+        assert!(read(&strings).is_err());
+        assert!(read(&[0x04, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err());
+    }
 
     #[test]
     fn reads_indefinite_and_constructed_octets() {

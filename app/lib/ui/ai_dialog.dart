@@ -115,7 +115,8 @@ class _AiDialogState extends State<_AiDialog> {
       );
     } else {
       // Opening an .ics file lets the system calendar import it.
-      final path = '${Directory.systemTemp.path}/DZ_${widget.m.dmId}.ics';
+      final path = core?.tempPath('DZ_${widget.m.dmId}.ics');
+      if (path == null) return;
       await File(path).writeAsString(ics);
       await core?.openFile(path);
     }

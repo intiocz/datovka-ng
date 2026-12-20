@@ -105,7 +105,9 @@ class _ConnectDialogState extends State<_ConnectDialog> {
         } else {
           await AiSettings.setApiKey(
             _key.text.trim(),
-            account: AiSettings.openaiAccount,
+            account: _kind == AssistantKind.api
+                ? AiSettings.openaiAccount
+                : AiSettings.endpointAccount,
           );
         }
       }

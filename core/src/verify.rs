@@ -41,6 +41,7 @@ const OID_TST_ATTR: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113
 const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
 const OID_O: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
 const OID_SKI: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.14");
+const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
 const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 const OID_EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
 const OID_KP_TIME_STAMPING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
@@ -116,6 +117,9 @@ pub struct SignatureReport {
     /// Chain to a bundled PostSignum root verified, all certificates valid at
     /// the signing time. `None` when there is no signer certificate.
     pub chain_trusted: Option<bool>,
+    /// The signer is the data box system itself, not just anyone with a
+    /// certificate from the same authority. `None` without a certificate.
+    pub signer_is_isds: Option<bool>,
     /// Common names from the signer certificate up to the root.
     pub chain: Vec<String>,
     pub dm_hash: Option<DmHashReport>,
@@ -328,6 +332,25 @@ impl Cert {
             .is_some_and(|bc| bc.ca)
     }
 
+    /// The certificate may sign documents: `keyUsage` has digitalSignature
+    /// or nonRepudiation. A certificate without the extension is not limited.
+    fn may_sign(&self) -> bool {
+        let Some(v) = self.extension(OID_KEY_USAGE) else {
+            return true;
+        };
+        // BIT STRING: the count of unused bits, then the flags.
+        matches!(ber::read(v), Ok((t, _)) if t.tag == 0x03
+            && t.content.get(1).is_some_and(|b| b & 0xc0 != 0))
+    }
+
+    /// The certificate of the data box system (production or test), the
+    /// only signer of messages and delivery infos.
+    fn is_isds(&self) -> bool {
+        !self.is_ca()
+            && self.may_sign()
+            && self.name().common_name.is_some_and(|cn| isds_name(&cn))
+    }
+
     fn has_time_stamping_eku(&self) -> bool {
         let Some(v) = self.extension(OID_EXT_KEY_USAGE) else {
             return false;
@@ -403,6 +426,16 @@ impl Cert {
         };
         issuer.rsa_verify(digest, &self.tbs, sig)
     }
+}
+
+/// Common name of the system certificate: "Informační systém datových
+/// schránek - produkční prostředí" (or "zkušební"). The organization changed
+/// over the years (Ministerstvo vnitra, Digitální a informační agentura).
+fn isds_name(common_name: &str) -> bool {
+    common_name
+        .trim()
+        .to_lowercase()
+        .starts_with("informační systém datových schránek")
 }
 
 fn unix(d: std::time::Duration) -> Option<DateTime<Utc>> {
@@ -975,6 +1008,19 @@ pub fn verify_zfo(zfo: &[u8]) -> Result<SignatureReport> {
         }
         None => (None, Vec::new()),
     };
+    // A chain to the authority is not enough: it also issues certificates
+    // to people and companies, and any of them can sign a made-up message.
+    let signer_is_isds = cert.map(Cert::is_isds);
+    if signer_is_isds == Some(false) {
+        problems.push(format!(
+            "Zprávu nepodepsal systém datových schránek, ale {}",
+            cert.map(|c| {
+                let n = c.name();
+                n.common_name.unwrap_or(n.dn)
+            })
+            .unwrap_or_default()
+        ));
+    }
 
     Ok(SignatureReport {
         signature_valid: check.signature_valid,
@@ -988,6 +1034,7 @@ pub fn verify_zfo(zfo: &[u8]) -> Result<SignatureReport> {
         digest_algorithm: check.digest.map(|d| d.name().to_string()),
         signature_algorithm: check.scheme.map(SigScheme::name),
         chain_trusted,
+        signer_is_isds,
         chain,
         dm_hash,
         timestamp,
@@ -1000,6 +1047,14 @@ pub fn verify_zfo(zfo: &[u8]) -> Result<SignatureReport> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_the_system_certificate_counts_as_isds() {
+        assert!(isds_name("Informační systém datových schránek - produkční prostředí"));
+        assert!(isds_name("Informační systém datových schránek - zkušební prostředí"));
+        assert!(!isds_name("Jan Novák"));
+        assert!(!isds_name("Falešný Informační systém datových schránek"));
+    }
 
     /// Locates `reference/datovka-qt/tests/data` in an ancestor of the crate.
     fn data_dir() -> Option<PathBuf> {
@@ -1046,6 +1101,7 @@ mod tests {
         );
         assert!(r.signing_time.is_some());
         assert_eq!(r.chain_trusted, Some(true), "{:?}", r.problems);
+        assert_eq!(r.signer_is_isds, Some(true), "{:?}", r.signer);
         assert_eq!(r.cert_valid_at_signing, Some(true));
         assert_eq!(r.dm_hash.as_ref().unwrap().matches_content, Some(true));
         let ts = r.timestamp.as_ref().unwrap();

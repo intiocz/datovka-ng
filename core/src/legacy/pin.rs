@@ -62,6 +62,12 @@ fn pbkdf2(pin: &str, salt: &[u8], out_len: usize) -> Vec<u8> {
     out
 }
 
+/// Compares without stopping at the first difference, so the time taken
+/// says nothing about how much of the code matched.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
 /// Strips the quotes `QSettings` puts around some INI values.
 fn ini_value(v: &str) -> &str {
     let v = v.trim();
@@ -120,7 +126,7 @@ impl PinSettings {
         }
         let salt = b64_decode(&self.salt_b64)?;
         let code = b64_decode(&self.code_b64)?;
-        Ok(pbkdf2(pin, &salt, PIN_CODE_LEN) == code)
+        Ok(same_bytes(&pbkdf2(pin, &salt, PIN_CODE_LEN), &code))
     }
 
     /// New verifier for `pin` (random 64-byte salt), as `updatePinValue()`.

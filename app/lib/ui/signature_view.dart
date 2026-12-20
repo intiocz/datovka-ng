@@ -6,6 +6,8 @@ import 'info_view.dart';
 /// Overall result of a local verification report from the core.
 bool signatureOk(Map<String, dynamic> r) {
   if (r['signature_valid'] != true || r['chain_trusted'] == false) return false;
+  // Signed by someone else than the data box system: not an original.
+  if (r['signer_is_isds'] == false) return false;
   final ts = r['timestamp'] as Map?;
   if (ts != null &&
       (ts['signature_valid'] != true || ts['imprint_matches'] == false)) {
@@ -57,6 +59,7 @@ Future<void> showSignatureReport(BuildContext context, Map<String, dynamic> r) {
                 data: {
                   'Podpis platný': _yes(r['signature_valid']),
                   'Podepsal': _name(r['signer']),
+                  'Podepsal systém datových schránek': _yes(r['signer_is_isds']),
                   'Vydavatel certifikátu': _name(r['issuer']),
                   'Certifikát platí':
                       '${r['cert_not_before'] ?? '?'} – ${r['cert_not_after'] ?? '?'}',
