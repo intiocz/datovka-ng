@@ -10,7 +10,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: System packages
         run: |
           sudo apt-get update
@@ -44,7 +44,7 @@ jobs:
           dpkg-deb -c DatovkaNG-linux-amd64.deb | grep -E "hicolor/256x256/apps/datovka-ng.png|cz.user.datovka_ng.desktop"
           sh scripts/package-appimage.sh "$bundle" "$ver" DatovkaNG-linux-x86_64.AppImage x86_64
           test -x DatovkaNG-linux-x86_64.AppImage
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: DATOVKA-linux-x64
           path: DATOVKA-linux-x64.tar.gz
@@ -54,7 +54,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     if: github.server_url == 'https://github.com'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: System packages
         run: |
           sudo apt-get update
@@ -79,7 +79,7 @@ jobs:
           dpkg-deb -f DatovkaNG-linux-arm64.deb Architecture | grep -x arm64
           sh scripts/package-appimage.sh "$bundle" "$ver" DatovkaNG-linux-aarch64.AppImage aarch64
           test -x DatovkaNG-linux-aarch64.AppImage
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: DatovkaNG-linux-arm64
           path: DatovkaNG-linux-arm64.deb
@@ -90,7 +90,7 @@ jobs:
     runs-on: macos-15
     if: github.server_url == 'https://github.com'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
@@ -117,13 +117,13 @@ jobs:
           kill -0 "$pid" || { echo "Aplikace skončila."; exit 1; }
           kill "$pid"
           ditto -c -k --keepParent "$app" DatovkaNG-macos.zip
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
           name: macos-screen
           path: macos-screen.png
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: DatovkaNG-macos
           path: DatovkaNG-macos.zip
@@ -131,7 +131,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
@@ -174,13 +174,13 @@ jobs:
             exit 1
           }
           Stop-Process -Id $p.Id
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
           name: windows-screen
           path: windows-screen.png
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: DATOVKA-windows-x64
           path: DATOVKA-windows-x64.zip
